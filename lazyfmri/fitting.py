@@ -3742,6 +3742,9 @@ class HRFMetrics():
         rows, quality = [], {}
         final_hrf = frame.copy()
         nan_policy = kwargs.get('nan_policy', False)
+        fwhm_policy = kwargs.get("fwhm_policy", "legacy")
+        if fwhm_policy not in ("legacy", "nan", "raise"):
+            raise ValueError("fwhm_policy must be legacy, nan or raise")
         context = alive_bar(len(columns), force_tty=True) if progress else nullcontext(lambda: None)
         with context as advance:
             for ix, column in enumerate(columns):
@@ -3768,8 +3771,11 @@ class HRFMetrics():
                         numeric = [v for v in record.values() if isinstance(v, (float, np.floating))]
                         if any(not np.isfinite(v) for v in numeric):
                             reason = 'partial_metrics'
+                        fwhm_status = getattr(result.iloc[0].get('fwhm_obj'), 'status', None)
+                        if fwhm_status not in (None, 'ok'):
+                            reason = fwhm_status if reason == 'ok' else f'{reason}; {fwhm_status}'
                     except (ValueError, FloatingPointError, ZeroDivisionError) as exc:
-                        if not nan_policy:
+                        if not nan_policy or (fwhm_policy == 'raise' and 'Could not extract FWHM' in str(exc)):
                             raise ValueError(f'HRF metric extraction failed for {column}: {exc}') from exc
                         reason = str(exc)
                 rows.append(record)
@@ -4258,7 +4264,7 @@ class HRFMetrics():
             t1
         )
 
-        if not np.isfinite(intsc) or verify_slope:
+        if verify_slope:
             
             # this y_lim will scale other subplots too
             tmp = hrf_rs.values.squeeze()
@@ -4279,8 +4285,8 @@ class HRFMetrics():
                 **kwargs
             )
 
-            if not np.isfinite(intsc) and not nan_policy:
-                raise ValueError("Could not extract onset time from profile; regression fit doesn't cross 0 ")
+        if not np.isfinite(intsc) and not nan_policy:
+            raise ValueError("Could not extract onset time from profile; regression fit doesn't cross 0 ")
 
         return slope_val, intsc
 
@@ -4836,6 +4842,7 @@ class HRFMetrics():
         max_scaler=0.05,
         noise_scaler=1      ,
         verify_fwhm=False,
+        fwhm_policy="legacy",
         **kwargs  
         ):
 
@@ -4874,6 +4881,9 @@ class HRFMetrics():
             fwhm_values = HRFMetrics._get_fwhm(hrf_data)
         """
 
+        if fwhm_policy not in ("legacy", "nan", "raise"):
+            raise ValueError("fwhm_policy must be legacy, nan or raise")
+
         # fetch time stamps
         time, time_col = self._get_time(hrf)
 
@@ -4909,9 +4919,12 @@ class HRFMetrics():
                 hrf.values,
                 negative=negative,
                 amplitude=mag["amplitude"],
-                peak_time=mag["t"]
+                peak_time=mag["t"],
+                fwhm_policy=fwhm_policy
             )
-            if fwhm_val.status != 'ok' and not nan_policy:
+            if fwhm_val.status == 'missing_half_max_crossings' and (
+                fwhm_policy == 'raise' or (fwhm_policy == 'legacy' and not nan_policy)
+            ):
                 raise ValueError(fwhm_val.status)
 
             fwhm_dict = {
@@ -4921,7 +4934,7 @@ class HRFMetrics():
                 "obj": fwhm_val
             }
 
-            if verify_fwhm:
+            if verify_fwhm and np.isfinite(fwhm_val.fwhm):
                 pl = self.plot_profile_for_debugging(
                     hrf,
                     **kwargs
@@ -4939,7 +4952,7 @@ class HRFMetrics():
                 )
 
         except Exception as e:
-            if not nan_policy:
+            if fwhm_policy == "raise" or (fwhm_policy == "legacy" and not nan_policy):
                 pl = self.plot_profile_for_debugging(hrf)
                 raise ValueError(f"Could not extract FWHM from this profile: {e}")  # noqa: F821
             else:
@@ -4972,6 +4985,7 @@ class HRFMetrics():
         verify_slope=False,
         verify_auc=False,
         verify_fwhm=False,
+        fwhm_policy="legacy",
         **kwargs
         ):
 
@@ -5017,6 +5031,9 @@ class HRFMetrics():
 
             hrf_metrics, fwhm_info, processed_hrf = HRFMetrics._get_single_hrf_metrics(hrf_data)
         """
+
+        if fwhm_policy not in ("legacy", "nan", "raise"):
+            raise ValueError("fwhm_policy must be legacy, nan or raise")
 
         # verify input type
         hrf = self._verify_input(
@@ -5101,73 +5118,99 @@ class HRFMetrics():
             max_scaler=max_scaler,
             noise_scaler=noise_scaler,
             verify_fwhm=verify_fwhm,
+            fwhm_policy=fwhm_policy,
             axs=axs_dict.get("verify_fwhm"),
             title="FWHM"            
         )
 
         # rise slope
-        rise_slope = self._get_riseslope_siero(
-            orig_hrf,
-            force_pos=force_pos,
-            force_neg=force_neg,
-            nan_policy=nan_policy,
-            peak=peak,
-            t_start=t_start,
-            resample_to_shape=resample_to_shape,
-            max_scaler=max_scaler,
-            noise_scaler=noise_scaler,
-            verify_slope=verify_slope,
-            axs=axs_dict.get("verify_slope"),
-            title="slope & intercept"
-        )
+        try:
+            rise_slope = self._get_riseslope_siero(
+                orig_hrf,
+                force_pos=force_pos,
+                force_neg=force_neg,
+                nan_policy=nan_policy,
+                peak=peak,
+                t_start=t_start,
+                resample_to_shape=resample_to_shape,
+                max_scaler=max_scaler,
+                noise_scaler=noise_scaler,
+                verify_slope=verify_slope,
+                axs=axs_dict.get("verify_slope"),
+                title="slope & intercept"
+            )
+        except (ValueError, FloatingPointError, ZeroDivisionError, IndexError):
+            if not nan_policy:
+                raise
+            rise_slope = (np.nan, np.nan)
 
         # positive area + undershoot
-        auc = self._get_auc(
-            orig_hrf,
-            force_pos=force_pos,
-            force_neg=force_neg,
-            nan_policy=nan_policy,
-            peak=peak,
-            t_start=t_start,
-            resample_to_shape=resample_to_shape,
-            max_scaler=max_scaler,
-            noise_scaler=noise_scaler,
-        )
+        try:
+            auc = self._get_auc(
+                orig_hrf,
+                force_pos=force_pos,
+                force_neg=force_neg,
+                nan_policy=nan_policy,
+                peak=peak,
+                t_start=t_start,
+                resample_to_shape=resample_to_shape,
+                max_scaler=max_scaler,
+                noise_scaler=noise_scaler,
+            )
+        except (ValueError, FloatingPointError, ZeroDivisionError, IndexError):
+            if not nan_policy:
+                raise
+            auc = {"pos_area": np.nan, "undershoot": np.nan}
 
         # positive area + undershoot
-        simple_auc = self._get_auc_simple(
-            orig_hrf,
-            nan_policy=nan_policy,
-            t_start=t_start,
-            resample_to_shape=resample_to_shape,
-            verify_auc=verify_auc,
-            axs=axs_dict.get("verify_auc"),
-            title="AUC"            
-        )
+        try:
+            simple_auc = self._get_auc_simple(
+                orig_hrf,
+                nan_policy=nan_policy,
+                t_start=t_start,
+                resample_to_shape=resample_to_shape,
+                verify_auc=verify_auc,
+                axs=axs_dict.get("verify_auc"),
+                title="AUC"            
+            )
+        except (ValueError, FloatingPointError, ZeroDivisionError, IndexError):
+            if not nan_policy:
+                raise
+            simple_auc = dict.fromkeys(("pos_area", "neg_area", "total_area"), np.nan)
         
         # normalized peak positive area + undershoot
-        simple_auc_norm = self._get_auc_simple(
-            orig_hrf,
-            normalize=True,
-            nan_policy=nan_policy,
-            t_start=t_start,
-            resample_to_shape=resample_to_shape
-        )
+        try:
+            simple_auc_norm = self._get_auc_simple(
+                orig_hrf,
+                normalize=True,
+                nan_policy=nan_policy,
+                t_start=t_start,
+                resample_to_shape=resample_to_shape
+            )
+        except (ValueError, FloatingPointError, ZeroDivisionError, IndexError):
+            if not nan_policy:
+                raise
+            simple_auc_norm = dict.fromkeys(("pos_area", "neg_area", "total_area"), np.nan)
 
         # positive area + undershoot
         if not isinstance(peak, int):
             peak = 1
 
-        deriv = self._get_derivatives(
-            hrf,
-            force_pos=force_pos,
-            force_neg=force_neg,
-            peak=peak,
-            t_start=t_start,
-            resample_to_shape=resample_to_shape,
-            max_scaler=max_scaler,
-            noise_scaler=noise_scaler,
-        )
+        try:
+            deriv = self._get_derivatives(
+                hrf,
+                force_pos=force_pos,
+                force_neg=force_neg,
+                peak=peak,
+                t_start=t_start,
+                resample_to_shape=resample_to_shape,
+                max_scaler=max_scaler,
+                noise_scaler=noise_scaler,
+            )
+        except (ValueError, FloatingPointError, ZeroDivisionError, IndexError):
+            if not nan_policy:
+                raise
+            deriv = dict.fromkeys(("1st_deriv_amplitude", "1st_deriv_t", "2nd_deriv_amplitude", "2nd_deriv_t"), np.nan)
 
         ddict = {
             "magnitude": [mag["amplitude"]],
@@ -5199,8 +5242,10 @@ class HRFMetrics():
 
 
 class FWHM():
-    def __init__(self, x, hrf, resample=500, negative=False, amplitude=None, peak_time=None):
-        """Measure crossings bracketing the selected peak; return NaN if incomplete."""
+    def __init__(self, x, hrf, resample=500, negative=False, amplitude=None, peak_time=None, fwhm_policy="nan"):
+        """Measure peak-bracketing crossings, with optional legacy fallbacks."""
+        if fwhm_policy not in ("legacy", "nan", "raise"):
+            raise ValueError("fwhm_policy must be legacy, nan or raise")
         self.x = np.asarray(x, dtype=float).reshape(-1)
         self.hrf = np.asarray(hrf, dtype=float).reshape(-1)
         self.resample, self.negative, self.amplitude = resample, negative, amplitude
@@ -5219,6 +5264,15 @@ class FWHM():
         before, after = roots[roots < peak_time], roots[roots > peak_time]
         self.status = 'ok' if len(before) and len(after) else 'missing_half_max_crossings'
         self.ts = [before[-1], after[0]] if self.status == 'ok' else []
+        if not self.ts and fwhm_policy == "legacy":
+            if len(roots) == 1:
+                self.ts = [roots[0], self.use_x[-1]]
+                self.status = "legacy_single_crossing"
+            elif len(roots) >= 2:
+                self.ts = roots[:2].tolist()
+                self.status = "legacy_first_two_crossings"
+        if not self.ts and fwhm_policy == "raise":
+            raise ValueError(self.status)
         self.t0_, self.t1_ = self.ts if self.ts else (np.nan, np.nan)
         self.fwhm = self.t1_ - self.t0_
 
