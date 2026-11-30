@@ -10,6 +10,8 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from matplotlib.gridspec import GridSpec
 
+from ._volume_plotting import VolumeLayer, VolumePanel, plot_volume_slices
+
 
 class Defaults():
     """Defaults
@@ -27,6 +29,10 @@ class Defaults():
         Set the font size of axis labels/titles. Default = 18
     label_size: int
         Set the font size of tick labels. Default = 14
+    title_dict, row_dict, label_dict: dict, optional
+        Text properties used by plot_volume_slices for the figure title,
+        panel headings, and labels. Direct plot arguments can override these
+        properties.
     tick_width: float
         Set the line-width of the ticks. Default = 0.5
     tick_length: float
@@ -4668,6 +4674,11 @@ def conform_ax_to_obj(
 
 
 class LazyColorbar(Defaults):
+    """Draw a standalone colorbar or use the scale of an existing artist.
+
+    Pass mappable and axs to draw a colorbar for an existing image or other
+    ScalarMappable. The Matplotlib colorbar is available as colorbar.
+    """
 
     def __init__(
         self,
@@ -4684,8 +4695,14 @@ class LazyColorbar(Defaults):
         cm_nr=5,
         cm_decimal=3,
         cb_kws={},
-        font_kws={},
+        font_kws=None,
+        *,
+        mappable=None,
         **kwargs):
+
+        if mappable is not None:
+            cmap = mappable.get_cmap()
+            vmin, vmax = mappable.get_clim()
 
         self.cmap = cmap
         self.txt = txt
@@ -4699,7 +4716,7 @@ class LazyColorbar(Defaults):
         self.cm_nr = cm_nr
         self.cm_decimal = cm_decimal
         self.labels = labels
-        self.font_kws = font_kws
+        self.font_kws = dict(font_kws or {})
 
         if self.ori == "vertical":
             self.figsize = (self.figsize[1], self.figsize[0])
@@ -4720,7 +4737,7 @@ class LazyColorbar(Defaults):
             self.cmap = mpl.cm.get_cmap(self.cmap, 256)
 
         # decide ticks
-        if not isinstance(self.ticks, (np.ndarray, list)):
+        if mappable is None and not isinstance(self.ticks, (np.ndarray, list)):
             self.ticks = self.colormap_ticks(
                 vmin=self.vmin,
                 vmax=self.vmax,
@@ -4729,16 +4746,13 @@ class LazyColorbar(Defaults):
                 nr=self.cm_nr
             )
 
-        # plop everything in class
-        mpl.colorbar.Colorbar(
-            self.axs,
-            orientation=self.ori,
-            cmap=self.cmap,
-            norm=mpl.colors.Normalize(vmin, vmax),
-            label=self.txt,
-            ticks=self.ticks,
-            **cb_kws
-        )
+        bar_kws = dict(orientation=self.ori, label=self.txt, ticks=self.ticks, **cb_kws)
+        if mappable is None:
+            self.colorbar = mpl.colorbar.Colorbar(
+                self.axs, cmap=self.cmap, norm=mpl.colors.Normalize(vmin, vmax), **bar_kws
+            )
+        else:
+            self.colorbar = self.axs.figure.colorbar(mappable, cax=self.axs, **bar_kws)
 
         if self.ori == "vertical":
 
@@ -4790,8 +4804,8 @@ class LazyColorbar(Defaults):
                 axis=tick_ax
             )
 
-        # turn off frame
-        self.axs.set_frame_on(False)
+        if mappable is None:
+            self.axs.set_frame_on(False)
 
         # save
         self._save_figure(self.save_as)
