@@ -3444,6 +3444,9 @@ class LazyPoints(Defaults):
             mask = self.data[self.x] == cond
 
             vals = self.data.loc[mask, self.y]
+            if self.add_summary or self.connect_summary:
+                mean = vals.mean()
+                means.append(mean)
             xx = np.random.normal(i, self.jitter, len(vals))
 
             # store the actual plotted coordinates + pairing ID
@@ -3501,7 +3504,7 @@ class LazyPoints(Defaults):
 
                 self.axs.errorbar(
                     i,
-                    vals.mean(),
+                    mean,
                     yerr=yerr,
                     **self.error_kws,
                 )
