@@ -230,6 +230,13 @@ class Defaults():
         # update font widely
         self.update_rc(self.fontname)
 
+        # persist handletextpad
+        self.legend_kwargs = utils.update_kwargs(
+            self.legend_kwargs,
+            "handletextpad",
+            self.legend_handletext
+        )
+        
     def update_rc(self, font):
         """update font"""
         plt.rcParams.update({'font.family': font})
@@ -624,21 +631,35 @@ class Defaults():
 
 
     def _set_legend_labels(self, ax, labels=None):
+        """Draw a legend with optional anchor coordinates and layout participation."""
         if isinstance(labels, (list, np.ndarray)):
-            if "font_size" not in list(self.legend_kwargs.keys(
-            )) and "fontsize" not in list(self.legend_kwargs.keys()):
-                self.legend_kwargs["fontsize"] = self.label_size
-            
+            legend_kwargs = self.legend_kwargs.copy()
+            in_layout = legend_kwargs.pop("in_layout", True)
+            if "font_size" not in legend_kwargs and "fontsize" not in legend_kwargs:
+                legend_kwargs["fontsize"] = self.label_size
+
+            bbox_transform = legend_kwargs.get("bbox_transform")
+            if isinstance(bbox_transform, str):
+                if bbox_transform == "figure":
+                    legend_kwargs["bbox_transform"] = ax.figure.transFigure
+                elif bbox_transform == "axes":
+                    legend_kwargs["bbox_transform"] = ax.transAxes
+                else:
+                    raise ValueError(
+                        "legend_kwargs['bbox_transform'] must be 'figure', 'axes', "
+                        "or a Matplotlib transform."
+                    )
+
             handles, _ = ax.get_legend_handles_labels()
             if len(handles) == 0:
                 for artist, lbl in zip(ax.lines, labels):
                     artist.set_label(lbl)
-                    
-            ax.legend(
+
+            legend = ax.legend(
                 frameon=False,
-                handletextpad=self.legend_handletext,
-                **self.legend_kwargs,
+                **legend_kwargs,
             )
+            legend.set_in_layout(in_layout)
 
 
     def _save_as(self, save_as, **kwargs):
@@ -1814,15 +1835,18 @@ class LazyLine(Defaults):
 
         # give priority to specify x-lims rather than seaborn's xlim
         if not self.x_lim:
-            if isinstance(self.xlim_left, (float, int)):
-                self.axs.set_xlim(left=self.xlim_left)
-            else:
-                self.axs.set_xlim(left=self.t_[0])
-
-            if self.xlim_right:
-                self.axs.set_xlim(right=self.xlim_right)
-            else:
-                self.axs.set_xlim(right=self.t_[-1])
+            log_x = self.axs.get_xscale() == "log"
+            for side, bound, index in (
+                ("left", self.xlim_left, 0),
+                ("right", self.xlim_right, -1),
+            ):
+                if bound is None:
+                    if not len(self.t_):
+                        continue
+                    bound = self.t_[index]
+                    if log_x and (not np.isfinite(bound) or bound <= 0):
+                        continue
+                self.axs.set_xlim(**{side: bound})
 
         else:
             self.axs.set_xlim(self.x_lim)
@@ -3115,6 +3139,10 @@ class LazyPoints(Defaults):
     jitter : float, optional
         Standard deviation of the Gaussian jitter applied to the x-positions of
         individual observations, by default 0.05.
+    sns_offset : float, optional
+        Horizontal padding on each side, in units of category spacing.
+        The default is 0. With sns_trim=False (the default), the left
+        and bottom spines meet at the plot corner.
     alpha : float, optional
         Transparency of the individual data points, by default 0.7.
     point_size : float, optional
@@ -3271,7 +3299,7 @@ class LazyPoints(Defaults):
         figsize=None,
         jitter=0.05,
         alpha=0.7,
-        point_size=30,
+        point_size=34,
         point_color=None,
         order=None,
         palette=None,
@@ -3317,6 +3345,10 @@ class LazyPoints(Defaults):
         self.annotate_kws = annotate_kws
 
         self.plot()
+
+    def _despine(self, ax, *, offset=0, **kwargs):
+        # sns_offset already pads the x-limits in plot().
+        super()._despine(ax, offset=offset, **kwargs)
 
     def _connect_points(self, point_positions):
         """Connect repeated observations across x-axis conditions."""
@@ -3545,16 +3577,6 @@ class LazyPoints(Defaults):
         if not isinstance(self.y_label, str):
             self.axs.set(ylabel=None)
 
-        if hasattr(self, "trim_left"):
-            trim_left = self.trim_left
-        else:
-            trim_left = False
-
-        self._despine(
-            self.axs,
-            left=trim_left,
-        )
-
         # draw horizontal/vertical lines with ax?line
         self._add_line(ax=self.axs)
         self._add_span(ax=self.axs)
@@ -3567,7 +3589,7 @@ class LazyPoints(Defaults):
 
         self._add_line(ax=self.axs)
         self._add_span(ax=self.axs)
-        self._despine(self.axs)
+        self._despine(self.axs, left=getattr(self, "trim_left", False))
 
         if self.connect_summary:
             defaults = {
