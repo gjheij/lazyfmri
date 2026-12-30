@@ -6,6 +6,7 @@ import pandas as pd
 import seaborn as sns
 import matplotlib as mpl
 from typing import Union
+from copy import deepcopy
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from matplotlib.gridspec import GridSpec
@@ -621,6 +622,7 @@ class Defaults():
         if isinstance(xerr, (pd.Series, pd.DataFrame)):
             xerr = xerr.values
 
+        self.legend_kwargs = deepcopy(kwargs)
         ax.errorbar(
             x,
             y,
@@ -1835,18 +1837,15 @@ class LazyLine(Defaults):
 
         # give priority to specify x-lims rather than seaborn's xlim
         if not self.x_lim:
-            log_x = self.axs.get_xscale() == "log"
-            for side, bound, index in (
-                ("left", self.xlim_left, 0),
-                ("right", self.xlim_right, -1),
-            ):
-                if bound is None:
-                    if not len(self.t_):
-                        continue
-                    bound = self.t_[index]
-                    if log_x and (not np.isfinite(bound) or bound <= 0):
-                        continue
-                self.axs.set_xlim(**{side: bound})
+            if isinstance(self.xlim_left, (float, int)):
+                self.axs.set_xlim(left=self.xlim_left)
+            else:
+                self.axs.set_xlim(left=self.t_[0])
+
+            if self.xlim_right:
+                self.axs.set_xlim(right=self.xlim_right)
+            else:
+                self.axs.set_xlim(right=self.t_[-1])
 
         else:
             self.axs.set_xlim(self.x_lim)
@@ -3984,9 +3983,9 @@ class LazyButterfly:
     def __init__(
         self,
         data: pd.DataFrame,
-        left: str,
-        right: str,
-        y: str,
+        left: str = None,
+        right: str = None,
+        y: str = None,
         sort_by: str = None,
         ascending: bool = False,
         labels: list = None,
@@ -4014,18 +4013,23 @@ class LazyButterfly:
         **kwargs
     ):
 
+        if left is None and right is None:
+            raise ValueError("Provide at least one of left or right.")
+        if y is None:
+            raise ValueError("Provide a y column.")
+        self.single_side = left is None or right is None
         self.data = data.copy()
         self.left = left
         self.right = right
         self.y = y
-        self.sort_by = sort_by if sort_by is not None else right
+        self.sort_by = sort_by if sort_by is not None else (right if right is not None else left)
         self.ascending = ascending
         self.labels = labels
         self.figsize = figsize
         self.left_label = left_label
         self.right_label = right_label
-        self.left_color = left_color
-        self.right_color = right_color
+        self.left_color = right_color if left_color == "right" else left_color
+        self.right_color = left_color if right_color == "left" else right_color
         self.thr_color = thr_color
         self.thr_alpha = thr_alpha
         self.left_fmt = left_fmt
@@ -4058,9 +4062,10 @@ class LazyButterfly:
 
         self.__dict__.update(**self.kw_defaults.__dict__)
         self.__dict__.update(**kwargs)
+        self.title = title
+        self.save_as = save_as
         self.kw_defaults.update_rc(self.fontname)
 
-        print(self.axs)
         if self.xkcd:
             with plt.xkcd():
                 self.plot()
@@ -4174,7 +4179,88 @@ class LazyButterfly:
             **kwargs,
         )
     
+    def _plot_single(self):
+        side = "left" if self.left is not None else "right"
+        col = getattr(self, side)
+        fmt = getattr(self, f"{side}_fmt")
+        label = getattr(self, f"{side}_label")
+        color = getattr(self, f"{side}_color")
+        thr = getattr(self, f"{side}_thr")
+        self.data[col] = pd.to_numeric(self.data[col], errors="coerce")
+        self.data = (self.data.dropna(subset=[col, self.y])
+                     .sort_values(self.sort_by, ascending=self.ascending)
+                     .reset_index(drop=True))
+        if self.data.empty:
+            raise ValueError("No valid rows to plot.")
+        labels = self.labels if isinstance(self.labels, (list, np.ndarray)) else self.data[self.y].astype(str)
+        if len(labels) != len(self.data):
+            raise ValueError("`labels` must match data after dropping missing values.")
+        self.data["_lazy_butterfly_label"] = labels
+        values = self.data[col].to_numpy(dtype=float)
+        setattr(self, f"{side}_scaled", values / (np.max(np.abs(values)) or 1.0))
+        setattr(self, f"{side}_max", np.max(np.abs(values)) or 1.0)
+        self.kw_defaults._set_figure_axs(figsize=self.figsize)
+        self.ff = self.kw_defaults.axs
+        ax = self.ff
+        y_pos = np.arange(len(values))
+        ax.barh(y_pos, values, height=self.bar_height, color=color,
+                alpha=0.9, label=label, zorder=3)
+        ax.axvline(0, color="black", lw=1.1, alpha=0.75, zorder=5)
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(labels)
+        if not ax.yaxis_inverted():
+            ax.invert_yaxis()
+        scale = np.max(np.abs(values)) or 1.0
+        signed = np.any(values < 0)
+
+        xmin = -scale * self.lim if signed else 0
+        xmax = scale * self.lim
+
+        # Respect the requested side
+        if side == "left":
+            ax.set_xlim(xmax, xmin)
+        else:
+            ax.set_xlim(xmin, xmax)
+            
+        if thr is not None:
+            ax.axvspan(-abs(thr) if signed else 0, abs(thr),
+                       color=self.thr_color, alpha=self.thr_alpha, lw=0, zorder=0)
+        if self.add_value_labels:
+            for i, v in enumerate(values):
+
+                direction = -1 if v < 0 else 1
+
+                # Account for the physical direction of the bar
+                visual_direction = (
+                    -direction if side == "left" else direction
+                )
+
+                ax.text(
+                    v + direction * self.label_offset * scale,
+                    i,
+                    fmt.format(v),
+                    ha="right" if visual_direction < 0 else "left",
+                    va="center",
+                    fontsize=self.label_size,
+                    clip_on=False
+                )
+        ax.set_xlabel(self.x_label if self.x_label is not None else label,
+                      fontsize=self.font_size)
+        self.kw_defaults._set_tick_params(ax)
+        self.kw_defaults._set_spine_width(ax)
+        if self.add_grid:
+            ax.xaxis.grid(True, linestyle=self.grid_style, alpha=self.grid_alpha, zorder=0)
+        self.kw_defaults._set_title(ax, self.title)
+        if self.add_legend:
+            self.legend = ax.legend(frameon=False, fontsize=self.label_size, loc="lower right")
+        else:
+            self.legend = ax.legend([], [], frameon=False)
+        self.kw_defaults._despine(ax, left=False, bottom=False)
+            
     def plot(self):
+
+        if self.single_side:
+            return self._plot_single()
 
         self.data[self.left] = pd.to_numeric(self.data[self.left], errors="coerce")
         self.data[self.right] = pd.to_numeric(self.data[self.right], errors="coerce")
@@ -4302,6 +4388,7 @@ class LazyButterfly:
             left=False,
             bottom=False,
         )
+
 
 class LazySpecificationCurve(Defaults):
     """Specification-curve plot with an ordered estimate panel and parameter raster.
