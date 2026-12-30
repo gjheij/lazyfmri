@@ -1556,7 +1556,7 @@ class Posthoc(plotting.Defaults):
         # initialize plotting setting
         super().__init__(**kwargs)
 
-    def sort_posthoc(self, df):
+    def sort_posthoc(self, df, x_positions=None):
         """sort_posthoc
 
         Sorts the output of posthoc tests based on the distance between compared conditions. The function ensures that 
@@ -1566,6 +1566,9 @@ class Posthoc(plotting.Defaults):
         ----------
         df : pd.DataFrame
             Dataframe containing posthoc test results, with columns `"A"` and `"B"` indicating the conditions being compared.
+        x_positions : dict, optional
+            Map condition labels to their plotted x-coordinates.
+            Defaults to the integer category positions.
 
         Returns
         -------
@@ -1581,17 +1584,22 @@ class Posthoc(plotting.Defaults):
         """
 
 
-        distances = []
-        for contr in range(df.shape[0]):
-            A = df["A"].iloc[contr]
-            B = df["B"].iloc[contr]
-
-            x1 = self.conditions.index(A)
-            x2 = self.conditions.index(B)
-
-            distances.append(abs(x2 - x1))
-
-        df["distances"] = distances
+        if x_positions is None:
+            x_positions = {
+                condition: index
+                for index, condition in enumerate(self.conditions)
+            }
+        left = pd.to_numeric(df["A"].map(x_positions), errors="coerce")
+        right = pd.to_numeric(df["B"].map(x_positions), errors="coerce")
+        endpoints = np.column_stack((
+            left.to_numpy(dtype=float, na_value=np.nan),
+            right.to_numpy(dtype=float, na_value=np.nan),
+        ))
+        if not np.isfinite(endpoints).all():
+            raise ValueError(
+                "Provide a finite x-position for each compared condition."
+            )
+        df["distances"] = (right - left).abs()
         return df.sort_values("distances", ascending=False)
 
     def run_posthoc(
@@ -1619,6 +1627,9 @@ class Posthoc(plotting.Defaults):
             Additional positional arguments for the `pingouin` posthoc functions.
         **kwargs : dict
             Additional keyword arguments for the `pingouin` posthoc functions.
+            Pass `parametric=True` or `False` to choose the pairwise test
+            explicitly. Comparisons specified with `within` default to
+            nonparametric tests.
 
         Raises
         ------
@@ -1650,19 +1661,13 @@ class Posthoc(plotting.Defaults):
         except BaseException:
             raise ImportError("Could not import 'pingouin'")
 
-        # FDR-corrected post hocs
-        nonparam = False
-        kwargs["parametric"] = True
-        if "within" in list(kwargs.keys()):
-            nonparam = True
-            kwargs["parametric"] = False
+        parametric = kwargs.pop("parametric", "within" not in kwargs)
 
-        if paired:
-            if "between" in list(kwargs.keys()):
-                kwargs["within"] = kwargs["between"]
-                kwargs.pop("between")
+        if paired and "between" in kwargs:
+            kwargs["within"] = kwargs.pop("between")
 
-        if paired or nonparam:
+        within = "within" in kwargs
+        if paired or within or not parametric:
             self.test = "test"
 
         if self.test == "tukey":
@@ -1674,6 +1679,7 @@ class Posthoc(plotting.Defaults):
         else:
             self.posthoc = pg.pairwise_tests(
                 *args,
+                parametric=parametric,
                 **kwargs)
 
             if "p-corr" in list(self.posthoc.columns):
@@ -1682,7 +1688,7 @@ class Posthoc(plotting.Defaults):
                 self.p_tag = "p-unc"
 
         tagger = "between"
-        if paired or nonparam:
+        if paired or within:
             tagger = "within"
 
         if self.test == "inherit":
@@ -1692,6 +1698,7 @@ class Posthoc(plotting.Defaults):
 
         # internalize all kwargs
         self.__dict__.update(kwargs)
+        self.parametric = parametric
 
         self.conditions = utils.get_unique_ids(
             self.data, id=getattr(self, tagger), sort=False)
@@ -1708,6 +1715,7 @@ class Posthoc(plotting.Defaults):
             leg_size: float = 0.02,
             color: str = "black",
             *args,
+            x_positions=None,
             **kwargs):
 
         """plot_bars
@@ -1738,6 +1746,9 @@ class Posthoc(plotting.Defaults):
             Color of significance bars. Default is `"black"`.
         *args : tuple
             Additional arguments.
+        x_positions : dict, optional
+            Map the condition labels in the posthoc table to x-coordinates
+            in plot units. Defaults to the integer category positions.
         **kwargs : dict
             Additional keyword arguments.
 
@@ -1770,7 +1781,12 @@ class Posthoc(plotting.Defaults):
         self.minmax = list(self.axs.get_ylim())
 
         # sort posthoc so that bars furthest away are on top (if significant)
-        self.posthoc_sorted = self.sort_posthoc(self.posthoc)
+        if x_positions is None:
+            x_positions = {
+                condition: index
+                for index, condition in enumerate(self.conditions)
+            }
+        self.posthoc_sorted = self.sort_posthoc(self.posthoc, x_positions)
 
         if self.p_tag in list(self.posthoc_sorted.columns):
             p_meth = self.p_tag
@@ -1782,12 +1798,12 @@ class Posthoc(plotting.Defaults):
             p_val = self.posthoc_sorted[p_meth].iloc[contr]
             if p_val < self.alpha:
 
-                if 0.01 < p_val < 0.05:
-                    txt = "*"
-                elif 0.001 < p_val < 0.01:
-                    txt = "**"
-                elif p_val < 0.001:
+                if p_val < 0.001:
                     txt = "***"
+                elif p_val < 0.01:
+                    txt = "**"
+                else:
+                    txt = "*"
 
                 style = None
                 f_size = self.font_size
@@ -1805,8 +1821,8 @@ class Posthoc(plotting.Defaults):
                 A = self.posthoc_sorted["A"].iloc[contr]
                 B = self.posthoc_sorted["B"].iloc[contr]
 
-                x1 = self.conditions.index(A)
-                x2 = self.conditions.index(B)
+                x1 = float(x_positions[A])
+                x2 = float(x_positions[B])
 
                 diff = self.minmax[1] - self.minmax[0]
                 y, h, col = (diff * self.y_pos) + \
